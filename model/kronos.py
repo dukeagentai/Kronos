@@ -386,7 +386,19 @@ def sample_from_logits(logits, temperature=1.0, top_k=None, top_p=None, sample_l
     return x
 
 
-def auto_regressive_inference(tokenizer, model, x, x_stamp, y_stamp, max_context, pred_len, clip=5, T=1.0, top_k=0, top_p=0.99, sample_count=5, verbose=False):
+def _reduce_sample_paths(preds: np.ndarray, sample_count: int, reduce_samples: bool) -> np.ndarray:
+    """Reshape a (B * sample_count, T, F) prediction array to (B, sample_count, T, F).
+
+    When ``reduce_samples`` is True, averages over the sample axis (the original
+    behavior). Otherwise every independently sampled path is kept.
+    """
+    reshaped = preds.reshape(-1, sample_count, preds.shape[1], preds.shape[2])
+    if reduce_samples:
+        return np.mean(reshaped, axis=1)
+    return reshaped
+
+
+def auto_regressive_inference(tokenizer, model, x, x_stamp, y_stamp, max_context, pred_len, clip=5, T=1.0, top_k=0, top_p=0.99, sample_count=5, verbose=False, reduce_samples=True):
     with torch.no_grad():
         x = torch.clip(x, -clip, clip)
 
@@ -462,11 +474,8 @@ def auto_regressive_inference(tokenizer, model, x, x_stamp, y_stamp, max_context
             full_post[:, context_start:total_seq_len].contiguous()
         ]
         z = tokenizer.decode(input_tokens, half=True)
-        z = z.reshape(-1, sample_count, z.size(1), z.size(2))
         preds = z.cpu().numpy()
-        preds = np.mean(preds, axis=1)
-
-        return preds
+        return _reduce_sample_paths(preds, sample_count, reduce_samples)
 
 
 def calc_time_stamps(x_timestamp):
@@ -505,15 +514,18 @@ class KronosPredictor:
         self.tokenizer = self.tokenizer.to(self.device)
         self.model = self.model.to(self.device)
 
-    def generate(self, x, x_stamp, y_stamp, pred_len, T, top_k, top_p, sample_count, verbose):
+    def generate(self, x, x_stamp, y_stamp, pred_len, T, top_k, top_p, sample_count, verbose, reduce_samples=True):
 
         x_tensor = torch.from_numpy(np.array(x).astype(np.float32)).to(self.device)
         x_stamp_tensor = torch.from_numpy(np.array(x_stamp).astype(np.float32)).to(self.device)
         y_stamp_tensor = torch.from_numpy(np.array(y_stamp).astype(np.float32)).to(self.device)
 
         preds = auto_regressive_inference(self.tokenizer, self.model, x_tensor, x_stamp_tensor, y_stamp_tensor, self.max_context, pred_len,
-                                          self.clip, T, top_k, top_p, sample_count, verbose)
-        preds = preds[:, -pred_len:, :]
+                                          self.clip, T, top_k, top_p, sample_count, verbose, reduce_samples=reduce_samples)
+        if reduce_samples:
+            preds = preds[:, -pred_len:, :]
+        else:
+            preds = preds[:, :, -pred_len:, :]
         return preds
 
     def predict(self, df, x_timestamp, y_timestamp, pred_len, T=1.0, top_k=0, top_p=0.9, sample_count=1, verbose=True):
@@ -559,25 +571,8 @@ class KronosPredictor:
         return pred_df
 
 
-    def predict_batch(self, df_list, x_timestamp_list, y_timestamp_list, pred_len, T=1.0, top_k=0, top_p=0.9, sample_count=1, verbose=True):
-        """
-        Perform parallel (batch) prediction on multiple time series. All series must have the same historical length and prediction length (pred_len).
-
-        Args:
-            df_list (List[pd.DataFrame]): List of input DataFrames, each containing price columns and optional volume/amount columns.
-            x_timestamp_list (List[pd.DatetimeIndex or Series]): List of timestamps corresponding to historical data, length should match the number of rows in each DataFrame.
-            y_timestamp_list (List[pd.DatetimeIndex or Series]): List of future prediction timestamps, length should equal pred_len.
-            pred_len (int): Number of prediction steps.
-            T (float): Sampling temperature.
-            top_k (int): Top-k filtering threshold.
-            top_p (float): Top-p (nucleus sampling) threshold.
-            sample_count (int): Number of parallel samples per series, automatically averaged internally.
-            verbose (bool): Whether to display autoregressive progress.
-
-        Returns:
-            List[pd.DataFrame]: List of prediction results in the same order as input, each DataFrame contains
-                                `open, high, low, close, volume, amount` columns, indexed by corresponding `y_timestamp`.
-        """
+    def _prepare_batch(self, df_list, x_timestamp_list, y_timestamp_list, pred_len):
+        """Validate and normalize batch inputs shared by predict_batch and predict_batch_samples."""
         # Basic validation
         if not isinstance(df_list, (list, tuple)) or not isinstance(x_timestamp_list, (list, tuple)) or not isinstance(y_timestamp_list, (list, tuple)):
             raise ValueError("df_list, x_timestamp_list, y_timestamp_list must be list or tuple types.")
@@ -649,6 +644,29 @@ class KronosPredictor:
         x_stamp_batch = np.stack(x_stamp_list, axis=0).astype(np.float32) # (B, seq_len, time_feat)
         y_stamp_batch = np.stack(y_stamp_list, axis=0).astype(np.float32) # (B, pred_len, time_feat)
 
+        return x_batch, x_stamp_batch, y_stamp_batch, means, stds, num_series
+
+    def predict_batch(self, df_list, x_timestamp_list, y_timestamp_list, pred_len, T=1.0, top_k=0, top_p=0.9, sample_count=1, verbose=True):
+        """
+        Perform parallel (batch) prediction on multiple time series. All series must have the same historical length and prediction length (pred_len).
+
+        Args:
+            df_list (List[pd.DataFrame]): List of input DataFrames, each containing price columns and optional volume/amount columns.
+            x_timestamp_list (List[pd.DatetimeIndex or Series]): List of timestamps corresponding to historical data, length should match the number of rows in each DataFrame.
+            y_timestamp_list (List[pd.DatetimeIndex or Series]): List of future prediction timestamps, length should equal pred_len.
+            pred_len (int): Number of prediction steps.
+            T (float): Sampling temperature.
+            top_k (int): Top-k filtering threshold.
+            top_p (float): Top-p (nucleus sampling) threshold.
+            sample_count (int): Number of parallel samples per series, automatically averaged internally.
+            verbose (bool): Whether to display autoregressive progress.
+
+        Returns:
+            List[pd.DataFrame]: List of prediction results in the same order as input, each DataFrame contains
+                                `open, high, low, close, volume, amount` columns, indexed by corresponding `y_timestamp`.
+        """
+        x_batch, x_stamp_batch, y_stamp_batch, means, stds, num_series = self._prepare_batch(df_list, x_timestamp_list, y_timestamp_list, pred_len)
+
         preds = self.generate(x_batch, x_stamp_batch, y_stamp_batch, pred_len, T, top_k, top_p, sample_count, verbose)
         # preds: (B, pred_len, feat)
 
@@ -659,4 +677,38 @@ class KronosPredictor:
             pred_dfs.append(pred_df)
 
         return pred_dfs
+
+    def predict_batch_samples(self, df_list, x_timestamp_list, y_timestamp_list, pred_len, T=1.0, top_k=0, top_p=0.9, sample_count=1, verbose=True):
+        """
+        Like predict_batch, but returns every independently sampled path instead of
+        collapsing sample_count draws into a single mean path per series. Every
+        sample for every series is still produced by one batched autoregressive
+        computation (the sample dimension is folded into the model batch), so this
+        is not sample_count times slower than predict_batch with sample_count=1 --
+        it is the batched equivalent of calling predict_batch sample_count separate
+        times.
+
+        Args:
+            Same as predict_batch.
+
+        Returns:
+            List[List[pd.DataFrame]]: For each input series (outer list, same order
+            as df_list), a list of `sample_count` independently sampled prediction
+            DataFrames.
+        """
+        x_batch, x_stamp_batch, y_stamp_batch, means, stds, num_series = self._prepare_batch(df_list, x_timestamp_list, y_timestamp_list, pred_len)
+
+        preds = self.generate(x_batch, x_stamp_batch, y_stamp_batch, pred_len, T, top_k, top_p, sample_count, verbose, reduce_samples=False)
+        # preds: (B, sample_count, pred_len, feat)
+
+        pred_lists = []
+        for i in range(num_series):
+            series_samples = []
+            for s in range(sample_count):
+                preds_i = preds[i, s] * (stds[i] + 1e-5) + means[i]
+                pred_df = pd.DataFrame(preds_i, columns=self.price_cols + [self.vol_col, self.amt_vol], index=y_timestamp_list[i])
+                series_samples.append(pred_df)
+            pred_lists.append(series_samples)
+
+        return pred_lists
 
